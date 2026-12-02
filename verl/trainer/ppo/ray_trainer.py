@@ -171,6 +171,13 @@ def compute_advantage(data: DataProto, gamma, lam, adv_estimator, config):
         advantages, returns = core_algos.compute_grpo_outcome_advantage(token_level_rewards=token_level_rewards,
                                                                         eos_mask=response_mask,
                                                                         index=index)
+        credit_weight = config.algorithm.get("chunk_credit_weight", 0.0)
+        if credit_weight:
+            from object_credit import add_chunk_credit
+            if "boundary_values" not in data.batch.keys():
+                raise ValueError("Set actor_rollout_ref.rollout.credit_repeats above zero for chunk credit")
+            advantages = add_chunk_credit(advantages, response_mask, data.batch["boundary_values"],
+                                          responses.size(2), credit_weight)
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
         
