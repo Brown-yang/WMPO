@@ -230,9 +230,69 @@ class RobWMHFRollout(BaseRollout):
         self.device = self.vae.device
         self.dtype = self.vae.dtype
         self.latent_size = self.vae.get_latent_size(input_size = [12, 256, 256])
+        self.relation_model = None
+        checkpoint = config.get("relation_checkpoint")
+        if checkpoint:
+            from object_credit import RelationTransition
+            self.relation_model = RelationTransition().to(self.device)
+            self.relation_model.load_state_dict(torch.load(checkpoint, map_location=self.device, weights_only=True))
+            self.relation_model.eval().requires_grad_(False)
+
         
         
     
+    def _advance_imagined(self, latent_history, frames, xy_history, descriptions):
+        inputs = [{"full_image": resize_image(frame, (224, 224))} for frame in frames]
+        output = self._generate_one_step(self.process_input(inputs, descriptions))
+        chunk = self.config.action_chunks_len
+        actions = torch.as_tensor(output["normalized_actions"], device=self.device,
+                                  dtype=self.dtype).reshape(len(frames), chunk, -1)
+        noise = torch.randn(len(frames), self.vae.out_channels, chunk, *self.latent_size[1:],
+                            device=self.device, dtype=self.dtype)
+        z = torch.cat((latent_history, noise), dim=2)
+        mask = torch.zeros(len(frames), z.shape[2], device=self.device, dtype=torch.long)
+        mask[:, -chunk:] = 1
+        sampled = self.scheduler.sample(self.world_model, z=z, y=actions, device=self.device,
+                                        additional_args=self.model_args, progress=False, mask=mask)
+        latents = sampled[:, :, -chunk:].to(self.dtype)
+        decoded = self.vae.decode(latents)
+        if self.relation_model is not None:
+            predicted = self.relation_model.predict(xy_history, actions.float())
+            rgb = decoded.transpose(1, 2).flatten(0, 1).float().mul(0.5).add(0.5)
+            corrected = self.relation_model.correct(rgb, predicted.flatten(0, 1))
+            observed = self.relation_model.locate(corrected).reshape(len(frames), chunk, 3, 2)
+            xy_history = torch.cat((xy_history, observed), 1)[:, -self.queue_len:]
+            decoded = corrected.reshape(len(frames), chunk, *corrected.shape[1:]).transpose(1, 2)
+            decoded = decoded.mul(2).sub(1).to(self.dtype)
+            # Both the VLA and the world's latent history see the corrected observation.
+            latents = self.vae.encode(decoded)
+        video = ((decoded.float().permute(0, 2, 3, 4, 1) * 0.5 + 0.5) * 255)
+        video = video.clamp(0, 255).to(torch.uint8).cpu().numpy()
+        return output, video, latents[:, :, -self.queue_len:], xy_history
+
+    @torch.no_grad()
+    def _boundary_values(self, snapshots, videos, descriptions, repeats):
+        # Each continuation includes the observed prefix for the same VideoMAE terminal rule.
+        chunk = self.config.action_chunks_len
+        values = []
+        for boundary, (latent, points) in enumerate(snapshots):
+            prefix = videos[:, :boundary * chunk + 1]
+            successes = []
+            for _ in range(repeats):
+                state = latent.to(self.device)
+                xy = points.to(self.device) if points is not None else None
+                frames = prefix[:, -1]
+                segments = [prefix]
+                for _step in range(boundary, len(snapshots)):
+                    _, segment, state, xy = self._advance_imagined(state, frames, xy, descriptions)
+                    segments.append(segment)
+                    frames = segment[:, -1]
+                outcome = self.predict_success(np.concatenate(segments, axis=1))["complete"]
+                successes.append(outcome.float())
+            values.append(torch.stack(successes).mean(0))
+        values.append(self.predict_success(videos)["complete"].float())
+        return torch.stack(values, dim=1)
+
     @torch.no_grad()
     def predict_success(self, videos, batch_size = 128):
         self.rm_model.eval()
@@ -336,7 +396,7 @@ class RobWMHFRollout(BaseRollout):
 
     
     @torch.no_grad()
-    def run_wm_inference(self, image_paths, max_steps, repeat=1):
+    def run_wm_inference(self, image_paths, max_steps, repeat=1, credit_repeats=0):
         """
         使用小批量（mini-batch）运行视频生成推理，并返回生成的视频数据。
 
@@ -357,86 +417,28 @@ class RobWMHFRollout(BaseRollout):
         image_history_tensor = latents.repeat(1, 1, self.queue_len, 1, 1)
         predicted_videos = [[np.expand_dims(frame, axis=0)] for frame in init_frames_numpys]
         current_frames_np = init_frames_numpys
-        frame_num = 1
-        while frame_num <= max_steps:
-            current_inputs = [{'full_image': resize_image(frame, (224, 224))} for frame in current_frames_np]
-    
-            vla_input = self.process_input(current_inputs, task_descriptions)
-            vla_output = self._generate_one_step(vla_input)
-            actions = vla_output["action"]
-            # breakpoint()
-            step_data = {
-                "responses": vla_output["responses"],
-                "input_ids": vla_output["input_ids"],
-                "attention_mask": vla_output["attention_mask"],
-                "pixel_values": vla_output["pixel_values"],
-                "action": actions,
-                "step": frame_num-1
-            }
-            vla_history.append(step_data)
-            
-            actions = torch.from_numpy(vla_output['normalized_actions'])
-            y = actions.to(self.device).to(self.dtype).reshape(current_batch_size, latent_chunk, -1)
-            
-            latent_size = self.latent_size
-
-            z = torch.randn(current_batch_size, self.vae.out_channels, latent_chunk, *latent_size[1:], device=self.device, dtype=self.dtype)
-            
-            # z_combined 的形状: (B, C, T_history + chunk, H, W)
-            z_combined = torch.concat([image_history_tensor, z], dim=2)
-            
-            masks = torch.zeros(current_batch_size, image_history_tensor.shape[2] + latent_chunk, device=self.device, dtype=torch.long)
-            masks[:, -latent_chunk:] = 1
-            samples = self.scheduler.sample(self.world_model, z=z_combined, y=y, device=self.device, additional_args=self.model_args, progress=False, mask=masks)
-            
-            # pred_latents 的形状: (B, C_latent, chunk, H_latent, W_latent)
-            pred_latents = samples[:, :, -latent_chunk:].to(self.dtype)
-
-            image_history_tensor = pred_latents.clone()[:, :, -self.queue_len:]
-            
-            # [修正 3] 移除解码前的 permute
-            # pred_latents 已经是正确的 (B, C, T, H, W) 格式，可直接输入 vae.decode
-            decoded_images = self.vae.decode(pred_latents)
-            
-            # decoded_images 的输出形状: (B, chunk, C, H, W)
-            # permute 以便转换为Numpy: (B, chunk, H, W, C)
-            pred_imgs_np = ((decoded_images.to(torch.float32).cpu().permute(0, 2, 3, 4, 1).numpy() * 0.5 + 0.5) * 255).clip(0, 255).astype(np.uint8)
-
-            new_current_frames = []
-            for i in range(current_batch_size):
-                # pred_imgs_np[i] 的形状: (chunk, H, W, C)
-                predicted_videos[i].append(pred_imgs_np[i])
-                # 更新当前帧为8帧里的最后一帧
-                new_current_frames.append(pred_imgs_np[i, -1])
-            current_frames_np = new_current_frames
-            frame_num += latent_chunk
-            print(f"Batch processing frame_num: {frame_num}")
-            # 
-            # --- 结果处理与保存 (此部分有修改) ---
-            # os.makedirs('./debug/wm', exist_ok=True)
-            # for i in range(current_batch_size):
-            #     final_video_frames = np.concatenate(predicted_videos[i], axis=0)
-                
-            #     result_item = {
-            #         'name': batch_video_names[i],
-            #         'video': final_video_frames
-            #     }
-            #     all_results.append(result_item)
-                
-            #     imageio.mimwrite(f"./debug/wm/{batch_video_names[i]}.mp4", final_video_frames, fps=30)
-            
-            # print(f"Finished processing batch. Saved videos: {batch_video_names}")
+        snapshots = []
+        xy_history = None
+        if self.relation_model is not None:
+            initial = self.relation_model.locate(init_frames_tensors.float() * 0.5 + 0.5)
+            xy_history = initial[:, None].expand(-1, self.queue_len, -1, -1)
+        for step in range(0, max_steps, latent_chunk):
+            if credit_repeats:
+                points = xy_history.cpu() if xy_history is not None else None
+                snapshots.append((image_history_tensor.cpu(), points))
+            output, segment, image_history_tensor, xy_history = self._advance_imagined(
+                image_history_tensor, current_frames_np, xy_history, task_descriptions)
+            history = {key: output[key] for key in ("responses", "input_ids", "attention_mask", "pixel_values", "action")}
+            history["step"] = step
+            vla_history.append(history)
+            for i, video in enumerate(segment):
+                predicted_videos[i].append(video)
+            current_frames_np = segment[:, -1]
         predicted_videos = [np.concatenate(predicted_videos[i], axis=0) for i in range(current_batch_size)]
         predicted_videos = np.array(predicted_videos)
-        # import pickle
-        # debug = {
-        #     "vla_history": vla_history,
-        #     "predicted_videos": predicted_videos
-        # }
-        # local_rank = dist.get_rank() % 8
-        # os.makedirs('./debug/pickle', exist_ok=True)
-        # with open(f'./debug/pickle/debug_{local_rank}.pkl', 'wb') as f:
-        #     pickle.dump(debug, f)
+        if credit_repeats:
+            values = self._boundary_values(snapshots, predicted_videos, task_descriptions, credit_repeats)
+            return vla_history, predicted_videos, values
         return vla_history, predicted_videos
 
     def _generate_wm_minibatch(self, prompts):        
@@ -456,7 +458,11 @@ class RobWMHFRollout(BaseRollout):
         
         import time
         start_time = time.time()
-        vla_history, videos = self.run_wm_inference(image_paths, max_steps, repeat=n_samples) 
+        repeats = int(self.config.get("credit_repeats", 0))
+        if repeats < 0:
+            raise ValueError("credit_repeats must be nonnegative")
+        rollout = self.run_wm_inference(image_paths, max_steps, repeat=n_samples, credit_repeats=repeats)
+        vla_history, videos = rollout[:2]
         end_time = time.time()
         print(f"Generate video time cost: {end_time-start_time}")
         # import pickle
@@ -484,6 +490,8 @@ class RobWMHFRollout(BaseRollout):
         for k,v in batch.items():
             batch[k] = torch.stack(v,dim=1) 
   
+        if repeats:
+            batch["boundary_values"] = rollout[2].to(self.device)
         batch["complete"] = task_records["complete"].to(dtype=torch.bool, device=self.device)
         batch["finish_step"] = task_records["finish_step"].to(dtype=torch.int64, device=self.device)
         batch['state_id'] = prompts.batch['state_id'].repeat_interleave(n_samples, dim=0)
